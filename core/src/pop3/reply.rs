@@ -130,7 +130,10 @@ pub(super) fn split_response_code(text: &str) -> (Option<String>, &str) {
     if code.is_empty() || code.contains(char::is_whitespace) {
         return (None, trimmed);
     }
-    (Some(code.to_ascii_uppercase()), rest[end + 1..].trim_start())
+    (
+        Some(code.to_ascii_uppercase()),
+        rest[end + 1..].trim_start(),
+    )
 }
 
 /// Whether an `-ERR` without a response code says the maildrop is in use.
@@ -255,13 +258,21 @@ mod tests {
             (None, "[not a code] x")
         );
         assert_eq!(split_response_code("no code"), (None, "no code"));
-        assert_eq!(split_response_code("[unterminated"), (None, "[unterminated"));
+        assert_eq!(
+            split_response_code("[unterminated"),
+            (None, "[unterminated")
+        );
         assert_eq!(split_response_code("[]"), (None, "[]"));
     }
 
     #[test]
     fn locked_texts_are_recognized_case_insensitively() {
-        for text in ["Mailbox is locked", "IN-USE", "in use by another session", "Server busy"] {
+        for text in [
+            "Mailbox is locked",
+            "IN-USE",
+            "in use by another session",
+            "Server busy",
+        ] {
             assert!(looks_locked(text), "{text}");
         }
         assert!(!looks_locked("no such message"));

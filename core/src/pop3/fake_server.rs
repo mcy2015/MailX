@@ -110,7 +110,13 @@ impl Script {
         Self {
             mode,
             offer_stls: true,
-            capabilities: Some(vec!["USER", "TOP", "UIDL", "RESP-CODES", "SASL PLAIN LOGIN"]),
+            capabilities: Some(vec![
+                "USER",
+                "TOP",
+                "UIDL",
+                "RESP-CODES",
+                "SASL PLAIN LOGIN",
+            ]),
             username: "zhang",
             password: "hunter2",
             echo_credentials: false,
@@ -299,7 +305,11 @@ async fn verdict(
         } else {
             String::new()
         };
-        say(socket, &format!("-ERR [AUTH] invalid credentials{echo}\r\n")).await?;
+        say(
+            socket,
+            &format!("-ERR [AUTH] invalid credentials{echo}\r\n"),
+        )
+        .await?;
         false
     };
     if accepted {
@@ -584,7 +594,10 @@ async fn run(mut socket: Socket, script: Script, seen: Seen) -> std::io::Result<
                 let body = if stage == Stage::Retr {
                     stuff(&message.body)
                 } else {
-                    stuff(&top(&message.body, numbers.get(1).copied().unwrap_or(0) as usize))
+                    stuff(&top(
+                        &message.body,
+                        numbers.get(1).copied().unwrap_or(0) as usize,
+                    ))
                 };
                 let mut text = format!("+OK {} octets\r\n", message.octets).into_bytes();
                 text.extend_from_slice(&body);
@@ -592,12 +605,18 @@ async fn run(mut socket: Socket, script: Script, seen: Seen) -> std::io::Result<
                     text.extend_from_slice(b".\r\n");
                 }
                 if let Some(bytes) = script.stall_body_after.filter(|_| stage == Stage::Retr) {
-                    socket.get_mut().write_all(&text[..bytes.min(text.len())]).await?;
+                    socket
+                        .get_mut()
+                        .write_all(&text[..bytes.min(text.len())])
+                        .await?;
                     socket.get_mut().flush().await?;
                     stall().await;
                 }
                 if let Some(bytes) = script.drop_body_after.filter(|_| stage == Stage::Retr) {
-                    socket.get_mut().write_all(&text[..bytes.min(text.len())]).await?;
+                    socket
+                        .get_mut()
+                        .write_all(&text[..bytes.min(text.len())])
+                        .await?;
                     socket.get_mut().flush().await?;
                     return Ok(());
                 }
@@ -633,8 +652,8 @@ async fn run(mut socket: Socket, script: Script, seen: Seen) -> std::io::Result<
                 say(&mut socket, &format!("{reply}\r\n")).await?;
             }
             "QUIT" => {
-                let reply = canned(Stage::Quit)
-                    .unwrap_or_else(|| "+OK fake POP3 signing off".into());
+                let reply =
+                    canned(Stage::Quit).unwrap_or_else(|| "+OK fake POP3 signing off".into());
                 if reply.starts_with("+OK") {
                     seen.lock().unwrap().deleted.extend(deleted.drain(..));
                 }

@@ -30,7 +30,7 @@ use tokio::time::timeout;
 use crate::accounts::types::TlsMode;
 use crate::net::{self, BoxedStream, CertificatePin, NetError, NetRoute};
 use crate::secrets::SecretValue;
-use reply::{Indicator, IoFail, MAX_LISTING_BYTES, MAX_LINE_BYTES, Status};
+use reply::{Indicator, IoFail, MAX_LINE_BYTES, MAX_LISTING_BYTES, Status};
 
 /// RFC 2449 section 4: a command line is at most 255 octets, CRLF included.
 const MAX_COMMAND_BYTES: usize = 255;
@@ -259,8 +259,7 @@ impl TlsSource {
         let host = login.host.as_str();
         match self {
             Self::Platform => {
-                net::upgrade_tls_on(stream, host, stack, login.trusted_certificate.clone())
-                    .await
+                net::upgrade_tls_on(stream, host, stack, login.trusted_certificate.clone()).await
             }
             // The platform library cannot trust the test CA; tests stand in
             // for it with the same rustls configuration.
@@ -361,7 +360,10 @@ fn err_status(status: &Status, login: &Pop3Login, stage: Stage) -> Failure {
 fn validate(login: &Pop3Login) -> Result<(), Failure> {
     let password = login.password.expose_secret();
     let username_ok = !login.username.is_empty()
-        && !login.username.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !login
+            .username
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
         && fits_command(&format!("USER {}", login.username));
     let password_ok = !password.is_empty()
         && !password.chars().any(char::is_control)
@@ -561,10 +563,7 @@ async fn connect_and_capa(
     };
     let mut conn = Conn::new(stream);
 
-    let greeting = conn
-        .status(timeouts.greeting)
-        .await
-        .map_err(io_outcome)?;
+    let greeting = conn.status(timeouts.greeting).await.map_err(io_outcome)?;
     match greeting.indicator {
         Indicator::Ok => {}
         Indicator::Err => {
@@ -833,7 +832,9 @@ impl Pop3Client {
     /// Marks a message; it is removed when the session ends with `+OK` to
     /// `QUIT`.
     pub(crate) async fn dele(&mut self, number: u32) -> Result<(), Failure> {
-        self.acknowledge(&format!("DELE {number}")).await.map(|_| ())
+        self.acknowledge(&format!("DELE {number}"))
+            .await
+            .map(|_| ())
     }
 
     /// Unmarks every `DELE` of this session.
@@ -920,7 +921,12 @@ mod unit_tests {
         assert!(parse_uidl(b"1 has space\r\n").is_err());
         assert!(parse_uidl(b"1 \r\n").is_err());
         assert!(parse_uidl(&format!("1 {}\r\n", "a".repeat(71)).as_bytes()).is_err());
-        assert_eq!(parse_uidl(&format!("1 {}\r\n", "a".repeat(70)).as_bytes()).unwrap().len(), 1);
+        assert_eq!(
+            parse_uidl(&format!("1 {}\r\n", "a".repeat(70)).as_bytes())
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -992,7 +998,10 @@ mod unit_tests {
                 password: SecretValue::new(password),
                 ..ok.clone()
             };
-            assert_eq!(validate(&bad).unwrap_err().reason, FailureReason::InvalidLogin);
+            assert_eq!(
+                validate(&bad).unwrap_err().reason,
+                FailureReason::InvalidLogin
+            );
         }
     }
 
@@ -1006,19 +1015,24 @@ mod unit_tests {
             password: SecretValue::new("hunter2".into()),
             trusted_certificate: None,
         };
-        let status = |text: &str| {
-            reply::parse_status(format!("-ERR {text}\r\n").as_bytes()).unwrap()
-        };
+        let status =
+            |text: &str| reply::parse_status(format!("-ERR {text}\r\n").as_bytes()).unwrap();
         let greeting = |text: &str| err_status(&status(text), &login, Stage::Greeting);
         let auth = |text: &str| err_status(&status(text), &login, Stage::Auth);
         let transaction = |text: &str| err_status(&status(text), &login, Stage::Transaction);
 
         let locked = greeting("[IN-USE] mailbox locked");
-        assert_eq!((locked.reason, locked.retryable), (FailureReason::Locked, true));
+        assert_eq!(
+            (locked.reason, locked.retryable),
+            (FailureReason::Locked, true)
+        );
         assert_eq!(locked.text.as_deref(), Some("mailbox locked"));
 
         let delay = auth("[LOGIN-DELAY] wait");
-        assert_eq!((delay.reason, delay.retryable), (FailureReason::LoginDelay, true));
+        assert_eq!(
+            (delay.reason, delay.retryable),
+            (FailureReason::LoginDelay, true)
+        );
 
         let rejected = auth("[AUTH] invalid credentials");
         assert_eq!(
@@ -1029,13 +1043,22 @@ mod unit_tests {
         assert_eq!(rejected.reason, FailureReason::AuthRejected);
 
         let permanent = transaction("[SYS/PERM] not allowed");
-        assert_eq!((permanent.reason, permanent.retryable), (FailureReason::Server, false));
+        assert_eq!(
+            (permanent.reason, permanent.retryable),
+            (FailureReason::Server, false)
+        );
         let temporary = transaction("[SYS/TEMP] try later");
-        assert_eq!((temporary.reason, temporary.retryable), (FailureReason::Server, true));
+        assert_eq!(
+            (temporary.reason, temporary.retryable),
+            (FailureReason::Server, true)
+        );
         let detail = transaction("[sys/perm/whatever] no");
         assert!(!detail.retryable);
         let plain = transaction("no such message");
-        assert_eq!((plain.reason, plain.retryable), (FailureReason::Server, true));
+        assert_eq!(
+            (plain.reason, plain.retryable),
+            (FailureReason::Server, true)
+        );
 
         let by_text = greeting("Mailbox is locked");
         assert_eq!(by_text.reason, FailureReason::Locked);

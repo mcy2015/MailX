@@ -382,7 +382,10 @@ async fn authentication_failures_keep_the_working_tls_stack() {
     let mut run = Run::new(port, TlsMode::Implicit);
     run.tls = tls_for(&tls);
     let failure = run.connect().await.err().unwrap();
-    assert_eq!(reason_of(failure.clone()), (FailureReason::AuthRejected, false));
+    assert_eq!(
+        reason_of(failure.clone()),
+        (FailureReason::AuthRejected, false)
+    );
     assert_eq!(failure.text.as_deref(), Some("bad credentials [redacted]"));
     // A failed login sends no QUIT: there is nothing to commit.
     assert!(!saw(&seen, "QUIT"));

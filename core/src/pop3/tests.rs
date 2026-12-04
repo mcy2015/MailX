@@ -131,7 +131,7 @@ async fn round_trip(mode: Mode, tls_mode: TlsMode, tls: &TestTls) -> Seen {
     let (port, seen) = fake_server::start(Script::new(mode).messages(three_messages())).await;
     let mut run = Run::new(port, tls_mode);
     run.tls = tls_for(tls);
-    let client = run.connect().await.unwrap();
+    let mut client = run.connect().await.unwrap();
     let caps = client.capabilities();
     assert!(caps.known && caps.uidl && caps.top, "{tls_mode:?}");
     // Whatever was offered before STLS is not what the session runs with.

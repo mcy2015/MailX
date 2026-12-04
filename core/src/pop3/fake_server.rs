@@ -527,7 +527,7 @@ async fn run(mut socket: Socket, script: Script, seen: Seen) -> std::io::Result<
                     .maildrop
                     .iter()
                     .enumerate()
-                    .filter(|(index, _)| !deleted.contains(&(index as u32 + 1)))
+                    .filter(|(index, _)| !deleted.contains(&(*index as u32 + 1)))
                     .map(|(_, message)| message)
                     .collect();
                 let octets: u64 = live.iter().map(|message| message.octets).sum();

@@ -131,7 +131,7 @@ async fn round_trip(mode: Mode, tls_mode: TlsMode, tls: &TestTls) -> Seen {
     let (port, seen) = fake_server::start(Script::new(mode).messages(three_messages())).await;
     let mut run = Run::new(port, tls_mode);
     run.tls = tls_for(tls);
-    let mut client = run.connect().await.unwrap();
+    let client = run.connect().await.unwrap();
     let caps = client.capabilities();
     assert!(caps.known && caps.uidl && caps.top, "{tls_mode:?}");
     // Whatever was offered before STLS is not what the session runs with.
@@ -292,7 +292,7 @@ async fn a_stls_refusal_after_advertising_it_is_a_server_error() {
     let mut run = Run::new(port, TlsMode::StartTls);
     run.tls = tls_for(&tls);
     let failure = run.connect().await.err().unwrap();
-    assert_eq!(reason_of(failure), (FailureReason::Server, true));
+    assert_eq!(reason_of(failure.clone()), (FailureReason::Server, true));
     assert_eq!(failure.text.as_deref(), Some("try later"));
     assert_eq!(commands(&seen), ["CAPA", "STLS"]);
 }
@@ -310,6 +310,8 @@ async fn a_tls_incompatible_server_is_retried_once_on_the_platform_stack() {
         };
         let script = Script::new(mode);
         let refusals = script.refuse_handshakes.clone();
+        // The first handshake is refused, as by a server sharing no suite.
+        refusals.store(1, Ordering::SeqCst);
         let (upstream, seen) = fake_server::start(script).await;
         let (proxy, targets) = fake_socks5(upstream).await;
         let tls_mode = if starttls {
@@ -323,7 +325,7 @@ async fn a_tls_incompatible_server_is_retried_once_on_the_platform_stack() {
         run.login.host = "pop.example.test".into();
         run.route = proxy_route(ProxyKind::Socks5, proxy);
         run.tls = tls_for(&tls);
-        let mut client = run.connect().await.unwrap();
+        let client = run.connect().await.unwrap();
         client.quit().await.unwrap();
         let state = seen.lock().unwrap();
         assert_eq!(state.connections, 2, "starttls={starttls}");
@@ -380,7 +382,7 @@ async fn authentication_failures_keep_the_working_tls_stack() {
     let mut run = Run::new(port, TlsMode::Implicit);
     run.tls = tls_for(&tls);
     let failure = run.connect().await.err().unwrap();
-    assert_eq!(reason_of(failure), (FailureReason::AuthRejected, false));
+    assert_eq!(reason_of(failure.clone()), (FailureReason::AuthRejected, false));
     assert_eq!(failure.text.as_deref(), Some("bad credentials [redacted]"));
     // A failed login sends no QUIT: there is nothing to commit.
     assert!(!saw(&seen, "QUIT"));
@@ -412,7 +414,7 @@ async fn login_and_user_pass_paths_authenticate() {
         "SASL LOGIN",
     ]))
     .await;
-    let mut client = Run::new(port, TlsMode::Plaintext).connect().await.unwrap();
+    let client = Run::new(port, TlsMode::Plaintext).connect().await.unwrap();
     client.quit().await.unwrap();
     let log = commands(&seen);
     assert_eq!(
@@ -430,7 +432,7 @@ async fn login_and_user_pass_paths_authenticate() {
 
     let (port, seen) =
         fake_server::start(Script::new(Mode::Plain).capabilities(vec!["UIDL", "USER"])).await;
-    let mut client = Run::new(port, TlsMode::Plaintext).connect().await.unwrap();
+    let client = Run::new(port, TlsMode::Plaintext).connect().await.unwrap();
     client.quit().await.unwrap();
     let log = commands(&seen);
     assert_eq!(log, ["CAPA", "USER zhang", "PASS", "AUTHOK", "QUIT"]);
@@ -461,7 +463,7 @@ async fn a_long_plain_initial_response_follows_an_empty_challenge() {
     run.login.username = LONG_USER.into();
     let token = STANDARD.encode(format!("\0{LONG_USER}\0{PASSWORD}"));
     assert!("AUTH PLAIN ".len() + token.len() + 2 > 255);
-    let mut client = run.connect().await.unwrap();
+    let client = run.connect().await.unwrap();
     client.quit().await.unwrap();
     assert_eq!(
         commands(&seen),
@@ -639,7 +641,7 @@ async fn a_server_without_capa_still_takes_user_pass() {
     let mut script = Script::new(Mode::Plain);
     script.capabilities = None;
     let (port, seen) = fake_server::start(script).await;
-    let mut client = Run::new(port, TlsMode::Plaintext).connect().await.unwrap();
+    let client = Run::new(port, TlsMode::Plaintext).connect().await.unwrap();
     assert_eq!(client.capabilities(), &Capabilities::default());
     client.quit().await.unwrap();
     assert_eq!(
@@ -741,7 +743,7 @@ async fn a_deleted_message_is_no_longer_there_for_retr() {
 async fn login_delay_is_read_from_capa() {
     let script = Script::new(Mode::Plain).capabilities(vec!["USER", "UIDL", "LOGIN-DELAY 30"]);
     let (port, _) = fake_server::start(script).await;
-    let mut client = Run::new(port, TlsMode::Plaintext).connect().await.unwrap();
+    let client = Run::new(port, TlsMode::Plaintext).connect().await.unwrap();
     assert_eq!(client.capabilities().login_delay, Some(30));
     client.quit().await.unwrap();
 }

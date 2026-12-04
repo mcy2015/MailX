@@ -46,7 +46,7 @@ if sys.argv[3]:
     files.append((pathlib.Path(sys.argv[3]), "@AppImage-runtime"))
 records = []
 errors = []
-limit = (2, 39)
+limit = (2, 36)
 highest = None
 for path, name in sorted(files, key=lambda item: item[1]):
     with path.open("rb") as stream:
@@ -84,11 +84,11 @@ for path, name in sorted(files, key=lambda item: item[1]):
         if highest is None or numeric > highest:
             highest = numeric
         if numeric > limit:
-            errors.append({"file": name, "error": "Above Ubuntu 24.04 baseline: " + version})
+            errors.append({"file": name, "error": "Above Debian 12 baseline: " + version})
     records.append({"file": name, "machine": machine, "required_versions": sorted(versions)})
 if not records:
     errors.append({"error": "No ELF files were checked"})
-print(json.dumps({"ok": not errors, "maximum_allowed": "GLIBC_2.39",
+print(json.dumps({"ok": not errors, "maximum_allowed": "GLIBC_2.36",
                   "highest_required": "GLIBC_" + ".".join(map(str, highest)) if highest else None,
                   "elf_files_checked": len(records), "errors": errors,
                   "files": records}, indent=2))

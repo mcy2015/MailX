@@ -12,6 +12,7 @@
 | [桌面生命周期](desktop-lifecycle.md) | 关窗、后台与托盘、安全退出、登录自动启动与静默启动 |
 | [数据库迁移与启动](database-migrations.md) | Implemented：版本化迁移、v1 兼容和业务启动准入 |
 | [同步与发信](mail-sync.md) | 账号生命周期、增量同步、断网恢复与防重复发送 |
+| [POP3 协议客户端](pop3.md) | Implemented（仅自动测试）：手写 POP3 会话、TLS 与认证、命令与响应解析、脚本化服务器；账号、同步与删服策略见上游 Phase 4 |
 | [移动邮件到文件夹](mail-move.md) | 移动到服务器文件夹的本地先行、`COPYUID` 改键与兜底规则；第一期已实现 |
 | [验证码识别](verification-codes.md) | core 本地规则识别、歧义结果、MIME 预算、开发探测与原生通知复制；平台交互待验 |
 | [日程与待办识别](action-items.md) | Proposed：L0 .ics / L1 本地正文高亮 / L2 内置 AI 提取、统一编辑确认、本机状态持久化与分阶段系统日历/待办写入 |

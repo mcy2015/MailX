@@ -763,8 +763,9 @@ impl Pop3Client {
         &mut self,
         line: &str,
         advertised: bool,
+        max_bytes: u64,
     ) -> Result<Vec<u8>, Failure> {
-        match self.collect(line, MAX_LISTING_BYTES).await {
+        match self.collect(line, max_bytes).await {
             Err(failure) if failure.reason == FailureReason::Server && !advertised => {
                 Err(Failure::permanent(FailureReason::Unsupported))
             }
@@ -825,7 +826,7 @@ impl Pop3Client {
         max_bytes: u64,
     ) -> Result<Vec<u8>, Failure> {
         let advertised = self.caps.top;
-        self.collect_capability(&format!("TOP {number} {lines}"), advertised)
+        self.collect_capability(&format!("TOP {number} {lines}"), advertised, max_bytes)
             .await
     }
 

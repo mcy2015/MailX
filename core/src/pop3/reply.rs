@@ -212,22 +212,22 @@ mod tests {
             parse_status(b"+OK\r\n").unwrap(),
             Status {
                 indicator: Indicator::Ok,
-                text: String::new()
-            }
+                text: String::new(),
+            },
         );
         assert_eq!(
             parse_status(b"+OK 2 320\n").unwrap(),
             Status {
                 indicator: Indicator::Ok,
-                text: "2 320".into()
-            }
+                text: "2 320".into(),
+            },
         );
         assert_eq!(
             parse_status(b"-ERR [IN-USE] mailbox locked\r\n").unwrap(),
             Status {
                 indicator: Indicator::Err,
-                text: "[IN-USE] mailbox locked".into()
-            }
+                text: "[IN-USE] mailbox locked".into(),
+            },
         );
         for continuation in ["+\r\n", "+ \r\n", "+ VXNlcm5hbWU6\r\n"] {
             assert_eq!(

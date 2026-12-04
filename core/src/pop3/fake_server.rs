@@ -32,6 +32,28 @@ pub(crate) enum Stage {
     Quit,
 }
 
+impl Stage {
+    fn of(keyword: &str) -> Option<Self> {
+        Some(match keyword {
+            "CAPA" => Self::Capa,
+            "STLS" => Self::Stls,
+            "AUTH" => Self::Auth,
+            "USER" => Self::User,
+            "PASS" => Self::Pass,
+            "STAT" => Self::Stat,
+            "LIST" => Self::List,
+            "UIDL" => Self::Uidl,
+            "RETR" => Self::Retr,
+            "TOP" => Self::Top,
+            "DELE" => Self::Dele,
+            "RSET" => Self::Rset,
+            "NOOP" => Self::Noop,
+            "QUIT" => Self::Quit,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Mode {
     Plain,
@@ -68,9 +90,12 @@ pub(crate) struct Script {
     pub replies: HashMap<Stage, String>,
     /// Never answer at this stage.
     pub stall: Option<Stage>,
-    /// RETR: send the status line and this many body bytes, then never finish.
+    /// RETR: send this many bytes of the response, then never finish.
     pub stall_body_after: Option<usize>,
-    /// Send everything but the terminator of this stage's response, then close.
+    /// RETR: send this many bytes of the response, then close the connection.
+    pub drop_body_after: Option<usize>,
+    /// Send everything but the terminator of this stage's response, then
+    /// close.
     pub drop_before_terminator: Option<Stage>,
     /// Bytes written in the same segment as the +OK to STLS.
     pub inject_after_stls: Vec<u8>,
@@ -93,6 +118,7 @@ impl Script {
             replies: HashMap::new(),
             stall: None,
             stall_body_after: None,
+            drop_body_after: None,
             drop_before_terminator: None,
             inject_after_stls: Vec::new(),
             refuse_handshakes: Arc::new(AtomicUsize::new(0)),
@@ -144,17 +170,6 @@ pub(crate) fn commands(seen: &Seen) -> Vec<String> {
 
 pub(crate) async fn start(script: Script) -> (u16, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    serve(listener, script).await
-}
-
-/// Like `start`, on a given port, so a test can bring a server up where
-/// connections were refused a moment ago.
-pub(crate) async fn start_at(port: u16, script: Script) -> (u16, Seen) {
-    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-    serve(listener, script).await
-}
-
-async fn serve(listener: TcpListener, script: Script) -> (u16, Seen) {
     let port = listener.local_addr().unwrap().port();
     let seen = Seen::default();
     let record = seen.clone();
@@ -176,11 +191,11 @@ async fn serve(listener: TcpListener, script: Script) -> (u16, Seen) {
                         .accept(socket)
                         .await
                     {
-                        Ok(tls) => serve_connection(Box::new(tls), script, record).await,
+                        Ok(tls) => serve(BufReader::new(Box::new(tls)), script, record).await,
                         Err(_) => record.lock().unwrap().tls_handshakes_failed += 1,
                     }
                 } else {
-                    serve_connection(Box::new(socket), script, record).await;
+                    serve(BufReader::new(Box::new(socket)), script, record).await;
                 }
             });
         }
@@ -222,7 +237,7 @@ async fn stall() {
     tokio::time::sleep(Duration::from_secs(3600)).await;
 }
 
-async fn serve_connection(socket: Socket, script: Script, seen: Seen) {
+async fn serve(socket: Socket, script: Script, seen: Seen) {
     let _ = run(socket, script, seen).await;
 }
 
@@ -328,11 +343,12 @@ fn top(body: &[u8], mut lines: usize) -> Vec<u8> {
     out
 }
 
+/// The keyword (upper-case) and the rest of a command line.
 fn split_command(line: &str) -> (String, Option<String>) {
-    let mut parts = line.splitn(2, ' ');
-    let keyword = parts.next().unwrap_or_default().to_ascii_uppercase();
-    let argument = parts.next().map(str::to_owned);
-    (keyword, argument)
+    match line.split_once(' ') {
+        Some((keyword, argument)) => (keyword.to_ascii_uppercase(), Some(argument.to_owned())),
+        None => (line.to_ascii_uppercase(), None),
+    }
 }
 
 async fn run(mut socket: Socket, script: Script, seen: Seen) -> std::io::Result<()> {
@@ -358,7 +374,8 @@ async fn run(mut socket: Socket, script: Script, seen: Seen) -> std::io::Result<
     let mut deleted: Vec<u32> = Vec::new();
 
     while let Some(line) = read_line(&mut socket).await? {
-        let command = line.trim_end().to_owned();
+        // Only the line end goes: a password may end with spaces.
+        let command = line.trim_end_matches(['\r', '\n']).to_owned();
         let (keyword, argument) = split_command(&command);
 
         if let Some(waiting_for) = pending.take() {
@@ -375,7 +392,8 @@ async fn run(mut socket: Socket, script: Script, seen: Seen) -> std::io::Result<
                     pending = Some(Pending::LoginPassword);
                 }
                 Pending::LoginPassword => {
-                    let user = seen.lock().unwrap().auth_username.clone().unwrap_or_default();
+                    let user = seen.lock().unwrap().auth_username.clone();
+                    let user = user.unwrap_or_default();
                     verdict(&mut socket, &script, &seen, &user, &decode(&command)).await?;
                 }
             }
@@ -395,11 +413,12 @@ async fn run(mut socket: Socket, script: Script, seen: Seen) -> std::io::Result<
             command.clone()
         });
 
+        if Stage::of(&keyword).is_some_and(|stage| script.stall == Some(stage)) {
+            stall().await;
+        }
+
         match keyword.as_str() {
             "CAPA" => {
-                if script.stall == Some(Stage::Capa) {
-                    stall().await;
-                }
                 if let Some(reply) = canned(Stage::Capa) {
                     say(&mut socket, &format!("{reply}\r\n")).await?;
                     continue;
@@ -448,25 +467,22 @@ async fn run(mut socket: Socket, script: Script, seen: Seen) -> std::io::Result<
                 }
             }
             "AUTH" => {
-                if script.stall == Some(Stage::Auth) {
-                    stall().await;
-                }
-                let parts: Vec<&str> = argument
+                let parts = argument
                     .as_deref()
                     .unwrap_or_default()
-                    .splitn(2, ' ')
-                    .collect();
-                match [parts.first().copied(), parts.get(1).copied()] {
-                    [Some("PLAIN"), Some(response)] => {
+                    .split_once(' ')
+                    .map_or((None, None), |(mech, rest)| (Some(mech), Some(rest)));
+                match parts {
+                    (Some("PLAIN"), Some(response)) => {
                         let (user, password) = decode_plain(response);
                         seen.lock().unwrap().auth_username = Some(user.clone());
                         verdict(&mut socket, &script, &seen, &user, &password).await?;
                     }
-                    [Some("PLAIN"), None] => {
+                    (Some("PLAIN"), None) => {
                         say(&mut socket, "+ \r\n").await?;
                         pending = Some(Pending::PlainResponse);
                     }
-                    [Some("LOGIN"), None] => {
+                    (Some("LOGIN"), None) => {
                         say(&mut socket, "+ \r\n").await?;
                         pending = Some(Pending::LoginUsername);
                     }
@@ -483,9 +499,6 @@ async fn run(mut socket: Socket, script: Script, seen: Seen) -> std::io::Result<
                 say(&mut socket, &format!("{reply}\r\n")).await?;
             }
             "PASS" => {
-                if script.stall == Some(Stage::Pass) {
-                    stall().await;
-                }
                 if let Some(reply) = canned(Stage::Pass) {
                     say(&mut socket, &format!("{reply}\r\n")).await?;
                     continue;
@@ -508,11 +521,9 @@ async fn run(mut socket: Socket, script: Script, seen: Seen) -> std::io::Result<
                     .map(|(_, message)| message)
                     .collect();
                 let octets: u64 = live.iter().map(|message| message.octets).sum();
-                let reply = canned(Stage::Stat).unwrap_or_else(|| "+OK".into());
-                let reply = if reply == "+OK" {
-                    format!("+OK {} {}", live.len(), octets)
-                } else {
-                    reply.to_owned()
+                let reply = match canned(Stage::Stat) {
+                    Some(reply) => reply,
+                    None => format!("+OK {} {}", live.len(), octets),
                 };
                 say(&mut socket, &format!("{reply}\r\n")).await?;
             }
@@ -547,9 +558,6 @@ async fn run(mut socket: Socket, script: Script, seen: Seen) -> std::io::Result<
                 } else {
                     Stage::Top
                 };
-                if script.stall == Some(stage) {
-                    stall().await;
-                }
                 if let Some(reply) = canned(stage) {
                     say(&mut socket, &format!("{reply}\r\n")).await?;
                     continue;
@@ -568,6 +576,11 @@ async fn run(mut socket: Socket, script: Script, seen: Seen) -> std::io::Result<
                     say(&mut socket, "-ERR no such message\r\n").await?;
                     continue;
                 };
+                // RFC 1939 section 5: a message marked deleted is no longer there.
+                if deleted.contains(&(numbers[0])) {
+                    say(&mut socket, "-ERR no such message\r\n").await?;
+                    continue;
+                }
                 let body = if stage == Stage::Retr {
                     stuff(&message.body)
                 } else {
@@ -575,20 +588,23 @@ async fn run(mut socket: Socket, script: Script, seen: Seen) -> std::io::Result<
                 };
                 let mut text = format!("+OK {} octets\r\n", message.octets).into_bytes();
                 text.extend_from_slice(&body);
-                let terminator: &[u8] = if script.drop_before_terminator == Some(stage) {
-                    &[]
-                } else {
-                    b".\r\n"
-                };
-                text.extend_from_slice(terminator);
-                let text = match script.stall_body_after {
-                    Some(bytes) if stage == Stage::Retr => &text[..bytes.min(text.len())],
-                    _ => &text[..],
-                };
-                socket.get_mut().write_all(text).await?;
-                socket.get_mut().flush().await?;
-                if script.stall_body_after.is_some() && stage == Stage::Retr {
+                if script.drop_before_terminator != Some(stage) {
+                    text.extend_from_slice(b".\r\n");
+                }
+                if let Some(bytes) = script.stall_body_after.filter(|_| stage == Stage::Retr) {
+                    socket.get_mut().write_all(&text[..bytes.min(text.len())]).await?;
+                    socket.get_mut().flush().await?;
                     stall().await;
+                }
+                if let Some(bytes) = script.drop_body_after.filter(|_| stage == Stage::Retr) {
+                    socket.get_mut().write_all(&text[..bytes.min(text.len())]).await?;
+                    socket.get_mut().flush().await?;
+                    return Ok(());
+                }
+                socket.get_mut().write_all(&text).await?;
+                socket.get_mut().flush().await?;
+                if script.drop_before_terminator == Some(stage) {
+                    return Ok(());
                 }
             }
             "DELE" => {

@@ -9,6 +9,11 @@
 //! stream is dropped without `QUIT`, so the server discards every pending
 //! `DELE` (RFC 1939 section 5); that is the safe direction.
 
+// Nothing wires this client up until the upstream Phase 4 sync worker lands
+// (docs/architecture/pop3.md), so the crate-private API would otherwise be
+// dead code under `-D warnings`. Remove this once a caller exists.
+#![allow(dead_code)]
+
 #[cfg(test)]
 pub(crate) mod fake_server;
 mod reply;
@@ -29,6 +34,11 @@ use reply::{Indicator, IoFail, MAX_LISTING_BYTES, MAX_LINE_BYTES, Status};
 
 /// RFC 2449 section 4: a command line is at most 255 octets, CRLF included.
 const MAX_COMMAND_BYTES: usize = 255;
+
+/// Whether `line` with its CRLF fits one command line.
+fn fits_command(line: &str) -> bool {
+    line.len() + 2 <= MAX_COMMAND_BYTES
+}
 
 /// Server and credentials for one POP3 login.
 #[derive(Clone, Debug)]
@@ -230,9 +240,7 @@ impl Conn {
             stream.write_all(b"\r\n").await.map_err(|_| IoFail::Io)?;
             stream.flush().await.map_err(|_| IoFail::Io)
         };
-        timeout(budget, write)
-            .await
-            .map_err(|_| IoFail::Timeout)?
+        timeout(budget, write).await.map_err(|_| IoFail::Timeout)?
     }
 
     async fn status(&mut self, budget: Duration) -> Result<Status, IoFail> {
@@ -346,31 +354,27 @@ fn err_status(status: &Status, login: &Pop3Login, stage: Stage) -> Failure {
     failure
 }
 
-fn control(byte: u8) -> bool {
-    byte < 0x20 || byte == 0x7f
-}
-
-/// POP3 arguments are printable and single (RFC 2449 section 4); anything
-/// else would split or inject a command line.
+/// POP3 arguments are printable and single, and a command line is at most 255
+/// octets (RFC 2449 section 4); anything else would split, inject or exceed.
+/// Checked before a single byte is sent. The SASL continuation lines are
+/// checked where the mechanism is known.
 fn validate(login: &Pop3Login) -> Result<(), Failure> {
     let password = login.password.expose_secret();
-    let bad_user = login.username.is_empty()
-        || login.username.bytes().any(|byte| control(byte) || byte == b' ');
-    let bad_password = password.is_empty() || password.bytes().any(control);
-    if bad_user || bad_password {
-        return Err(Failure::permanent(FailureReason::InvalidLogin));
+    let username_ok = !login.username.is_empty()
+        && !login.username.chars().any(|c| c.is_whitespace() || c.is_control())
+        && fits_command(&format!("USER {}", login.username));
+    let password_ok = !password.is_empty()
+        && !password.chars().any(char::is_control)
+        && fits_command(&format!("PASS {password}"));
+    if username_ok && password_ok {
+        return Ok(());
     }
-    Ok(())
+    Err(Failure::permanent(FailureReason::InvalidLogin))
 }
 
 /// Writes one command and reads its status line. Any I/O failure leaves the
 /// stream at an unknown position, so the session is marked broken.
-async fn exchange(
-    conn: &mut Conn,
-    login: &Pop3Login,
-    line: &str,
-    budget: Duration,
-) -> Result<Status, Failure> {
+async fn exchange(conn: &mut Conn, line: &str, budget: Duration) -> Result<Status, Failure> {
     if conn.broken {
         return Err(protocol());
     }
@@ -390,21 +394,28 @@ async fn exchange(
 
 /// Reads the lines after a `+OK` up to the terminator, unstuffing them. The
 /// terminator is tested before unstuffing: a line that is exactly `.` ends the
-/// response; `..` is a stuffed `.`.
+/// response; `..` is a stuffed `.`. A line over `max_line_bytes` is a protocol
+/// error; a body over `max_bytes` is the caller's limit.
 async fn multiline_body(
     conn: &mut Conn,
+    max_line_bytes: u64,
     max_bytes: u64,
     data_budget: Duration,
 ) -> Result<Vec<u8>, Failure> {
     let mut body = Vec::new();
     loop {
         // Always leave room for the terminator itself.
-        let cap = max_bytes.saturating_sub(body.len() as u64).max(3);
+        let remaining = max_bytes.saturating_sub(body.len() as u64).max(3);
+        // When the line limit is not below what is left of the total, a line
+        // over the cap has hit the total, not the line limit.
+        let total_limited = max_line_bytes >= remaining;
+        let cap = max_line_bytes.min(remaining);
         let line = match reply::read_line(&mut conn.reader, cap, data_budget).await {
             Ok(line) => line,
-            // In a body, a line over the cap is the caller's limit, not a
-            // malformed response.
-            Err(IoFail::Malformed) => return Err(broken(conn, FailureReason::TooLarge)),
+            Err(IoFail::Malformed) if total_limited => {
+                return Err(broken(conn, FailureReason::TooLarge));
+            }
+            Err(IoFail::Malformed) => return Err(broken(conn, FailureReason::Protocol)),
             Err(error) => {
                 conn.broken = true;
                 return Err(io_outcome(error));
@@ -466,12 +477,8 @@ fn parse_capa(body: &[u8]) -> Capabilities {
 
 /// Splits `<number> <rest>` at the first space.
 fn pair(line: &str) -> Result<(u32, &str), Failure> {
-    let mut words = line.splitn(2, ' ');
-    let number = words
-        .next()
-        .and_then(|word| word.parse().ok())
-        .ok_or_else(protocol)?;
-    let rest = words.next().ok_or_else(protocol)?;
+    let (number, rest) = line.split_once(' ').ok_or_else(protocol)?;
+    let number = number.parse().map_err(|_| protocol())?;
     Ok((number, rest))
 }
 
@@ -520,17 +527,17 @@ fn parse_uidl(body: &[u8]) -> Result<Vec<Uidl>, Failure> {
 
 async fn capa(
     conn: &mut Conn,
-    login: &Pop3Login,
-    budget: Duration,
+    command_budget: Duration,
+    data_budget: Duration,
 ) -> Result<Capabilities, Failure> {
-    let status = exchange(conn, login, "CAPA", budget).await?;
+    let status = exchange(conn, "CAPA", command_budget).await?;
     match status.indicator {
         Indicator::Ok => {}
         // RFC 2449 section 3: a server without extensions answers -ERR.
         Indicator::Err => return Ok(Capabilities::default()),
         Indicator::Continue => return Err(broken(conn, FailureReason::Protocol)),
     }
-    let body = multiline_body(conn, MAX_LISTING_BYTES, budget).await?;
+    let body = multiline_body(conn, MAX_LINE_BYTES, MAX_LISTING_BYTES, data_budget).await?;
     Ok(parse_capa(&body))
 }
 
@@ -565,14 +572,14 @@ async fn connect_and_capa(
         }
         Indicator::Continue => return Err(protocol().into()),
     }
-    let mut caps = capa(&mut conn, login, timeouts.command).await?;
+    let mut caps = capa(&mut conn, timeouts.command, timeouts.data).await?;
 
     if login.tls == TlsMode::StartTls {
         if !caps.stls {
             let _ = conn.write("QUIT", timeouts.quit).await;
             return Err(Failure::permanent(FailureReason::TlsUnavailable).into());
         }
-        let reply = exchange(&mut conn, login, "STLS", timeouts.command).await?;
+        let reply = exchange(&mut conn, "STLS", timeouts.command).await?;
         match reply.indicator {
             Indicator::Ok => {}
             Indicator::Err => return Err(err_status(&reply, login, Stage::Transaction).into()),
@@ -592,7 +599,7 @@ async fn connect_and_capa(
             .map_err(tls_setup_failure)?;
         conn = Conn::new(secured);
         // Capabilities learned before TLS are discarded, not trusted.
-        caps = capa(&mut conn, login, timeouts.command).await?;
+        caps = capa(&mut conn, timeouts.command, timeouts.data).await?;
     }
 
     Ok((conn, caps))
@@ -613,18 +620,22 @@ async fn authenticate(
 
     if has("PLAIN") {
         let token = STANDARD.encode(format!("\0{}\0{password}", login.username));
-        let status = if "AUTH PLAIN ".len() + token.len() + 2 <= MAX_COMMAND_BYTES {
-            exchange(conn, login, &format!("AUTH PLAIN {token}"), budget).await?
+        // A response line is itself a command line (RFC 2449 section 4).
+        if !fits_command(&token) {
+            return Err(Failure::permanent(FailureReason::InvalidLogin));
+        }
+        let status = if fits_command(&format!("AUTH PLAIN {token}")) {
+            exchange(conn, &format!("AUTH PLAIN {token}"), budget).await?
         } else {
             // RFC 5034 section 4: an initial response that would exceed the
             // command length follows an empty challenge instead.
-            let first = exchange(conn, login, "AUTH PLAIN", budget).await?;
+            let first = exchange(conn, "AUTH PLAIN", budget).await?;
             match first.indicator {
                 Indicator::Ok => return Ok(()),
                 Indicator::Err => return Err(verdict(&first)),
                 Indicator::Continue => {}
             }
-            exchange(conn, login, &token, budget).await?
+            exchange(conn, &token, budget).await?
         };
         return match status.indicator {
             Indicator::Ok => Ok(()),
@@ -639,19 +650,24 @@ async fn authenticate(
         };
     }
     if has("LOGIN") {
-        let first = exchange(conn, login, "AUTH LOGIN", budget).await?;
+        let encoded_user = STANDARD.encode(&login.username);
+        let encoded_password = STANDARD.encode(password);
+        if !fits_command(&encoded_user) || !fits_command(&encoded_password) {
+            return Err(Failure::permanent(FailureReason::InvalidLogin));
+        }
+        let first = exchange(conn, "AUTH LOGIN", budget).await?;
         match first.indicator {
             Indicator::Ok => return Ok(()),
             Indicator::Err => return Err(verdict(&first)),
             Indicator::Continue => {}
         }
-        let second = exchange(conn, login, &STANDARD.encode(&login.username), budget).await?;
+        let second = exchange(conn, &encoded_user, budget).await?;
         match second.indicator {
             Indicator::Ok => return Ok(()),
             Indicator::Err => return Err(verdict(&second)),
             Indicator::Continue => {}
         }
-        let third = exchange(conn, login, &STANDARD.encode(password), budget).await?;
+        let third = exchange(conn, &encoded_password, budget).await?;
         return match third.indicator {
             Indicator::Ok => Ok(()),
             Indicator::Err => Err(verdict(&third)),
@@ -662,13 +678,13 @@ async fn authenticate(
         };
     }
     if caps.user || !caps.known {
-        let first = exchange(conn, login, &format!("USER {}", login.username), budget).await?;
+        let first = exchange(conn, &format!("USER {}", login.username), budget).await?;
         match first.indicator {
             Indicator::Ok => {}
             Indicator::Err => return Err(verdict(&first)),
             Indicator::Continue => return Err(broken(conn, FailureReason::Protocol)),
         }
-        let second = exchange(conn, login, &format!("PASS {password}"), budget).await?;
+        let second = exchange(conn, &format!("PASS {password}"), budget).await?;
         return match second.indicator {
             Indicator::Ok => Ok(()),
             Indicator::Err => Err(verdict(&second)),
@@ -714,14 +730,14 @@ impl Pop3Client {
     /// Asks `CAPA` again; after authentication the server may know a more
     /// precise `LOGIN-DELAY` (RFC 2449 section 6.5).
     pub(crate) async fn capa(&mut self) -> Result<(), Failure> {
-        let caps = capa(&mut self.conn, &self.login, self.timeouts.command).await?;
+        let caps = capa(&mut self.conn, self.timeouts.command, self.timeouts.data).await?;
         self.caps = caps;
         Ok(())
     }
 
     /// Runs a command whose only payload is its status line.
     async fn acknowledge(&mut self, line: &str) -> Result<Status, Failure> {
-        let status = exchange(&mut self.conn, &self.login, line, self.timeouts.command).await?;
+        let status = exchange(&mut self.conn, line, self.timeouts.command).await?;
         match status.indicator {
             Indicator::Ok => Ok(status),
             Indicator::Err => Err(err_status(&status, &self.login, Stage::Transaction)),
@@ -732,13 +748,13 @@ impl Pop3Client {
     /// Runs a command with a multi-line response and returns the unstuffed
     /// body, within `max_bytes`.
     async fn collect(&mut self, line: &str, max_bytes: u64) -> Result<Vec<u8>, Failure> {
-        let status = exchange(&mut self.conn, &self.login, line, self.timeouts.command).await?;
+        let status = exchange(&mut self.conn, line, self.timeouts.command).await?;
         match status.indicator {
             Indicator::Ok => {}
             Indicator::Err => return Err(err_status(&status, &self.login, Stage::Transaction)),
             Indicator::Continue => return Err(broken(&mut self.conn, FailureReason::Protocol)),
         }
-        multiline_body(&mut self.conn, max_bytes, self.timeouts.data).await
+        multiline_body(&mut self.conn, max_bytes, max_bytes, self.timeouts.data).await
     }
 
     /// Like [`Self::collect`], but an `-ERR` to a capability the server never
@@ -757,19 +773,42 @@ impl Pop3Client {
         }
     }
 
+    /// Like [`Self::collect`], for a listing whose entry lines are bounded by
+    /// the status-line limit.
+    async fn collect_listing(&mut self, line: &str) -> Result<Vec<u8>, Failure> {
+        let status = exchange(&mut self.conn, line, self.timeouts.command).await?;
+        match status.indicator {
+            Indicator::Ok => {}
+            Indicator::Err => return Err(err_status(&status, &self.login, Stage::Transaction)),
+            Indicator::Continue => return Err(broken(&mut self.conn, FailureReason::Protocol)),
+        }
+        multiline_body(
+            &mut self.conn,
+            MAX_LINE_BYTES,
+            MAX_LISTING_BYTES,
+            self.timeouts.data,
+        )
+        .await
+    }
+
     pub(crate) async fn stat(&mut self) -> Result<Maildrop, Failure> {
         let status = self.acknowledge("STAT").await?;
         parse_stat(&status.text)
     }
 
     pub(crate) async fn list(&mut self) -> Result<Vec<Listing>, Failure> {
-        let body = self.collect("LIST", MAX_LISTING_BYTES).await?;
+        let body = self.collect_listing("LIST").await?;
         parse_listing(&body)
     }
 
     pub(crate) async fn uidl(&mut self) -> Result<Vec<Uidl>, Failure> {
         let advertised = self.caps.uidl;
-        let body = self.collect_capability("UIDL", advertised).await?;
+        let body = match self.collect_listing("UIDL").await {
+            Err(failure) if failure.reason == FailureReason::Server && !advertised => {
+                return Err(Failure::permanent(FailureReason::Unsupported));
+            }
+            other => other?,
+        };
         parse_uidl(&body)
     }
 
@@ -809,7 +848,7 @@ impl Pop3Client {
     /// Ends the session, committing pending `DELE`s. A `-ERR` leaves whether
     /// they were applied unknown to the caller.
     pub(crate) async fn quit(mut self) -> Result<(), Failure> {
-        let status = exchange(&mut self.conn, &self.login, "QUIT", self.timeouts.quit).await?;
+        let status = exchange(&mut self.conn, "QUIT", self.timeouts.quit).await?;
         match status.indicator {
             Indicator::Ok => Ok(()),
             Indicator::Err => Err(err_status(&status, &self.login, Stage::Transaction)),
@@ -844,10 +883,12 @@ mod unit_tests {
         assert_eq!(never.expire, None);
         assert_eq!(never.login_delay, Some(30));
         let unknown = parse_capa(b"TOP\r\nIMPLEMENTATION Dovecot ready.\r\n");
-        assert!(unknown.top && !unknown.uidl);
+        assert!(unknown.top);
+        assert!(!unknown.uidl);
         assert_eq!(unknown.implementation.as_deref(), Some("Dovecot ready."));
-        assert_eq!(parse_capa(b"\xff\xfe").known, true);
-        assert_eq!(parse_capa(b"\xff\xfe").uidl, false);
+        let binary = parse_capa(b"\xff\xfe");
+        assert!(binary.known);
+        assert!(!binary.uidl);
     }
 
     #[test]
@@ -858,12 +899,12 @@ mod unit_tests {
             [
                 Listing {
                     number: 1,
-                    octets: 120
+                    octets: 120,
                 },
                 Listing {
                     number: 2,
-                    octets: 200
-                }
+                    octets: 200,
+                },
             ]
         );
         assert!(parse_listing(b"1\r\n").is_err());
@@ -888,14 +929,14 @@ mod unit_tests {
             parse_stat("2 320").unwrap(),
             Maildrop {
                 messages: 2,
-                octets: 320
+                octets: 320,
             }
         );
         assert_eq!(
             parse_stat("0 0").unwrap(),
             Maildrop {
                 messages: 0,
-                octets: 0
+                octets: 0,
             }
         );
         assert!(parse_stat("2").is_err());
@@ -904,7 +945,7 @@ mod unit_tests {
     }
 
     #[test]
-    fn login_arguments_must_be_printable_and_single() {
+    fn login_arguments_must_be_printable_single_and_short() {
         let ok = Pop3Login {
             host: "localhost".into(),
             port: 110,
@@ -914,9 +955,17 @@ mod unit_tests {
             trusted_certificate: None,
         };
         assert_eq!(validate(&ok), Ok(()));
+        // The longest USER and PASS lines that still fit.
+        let fits = Pop3Login {
+            username: "u".repeat(MAX_COMMAND_BYTES - "USER ".len() - 2),
+            password: SecretValue::new("x".repeat(MAX_COMMAND_BYTES - "PASS ".len() - 2)),
+            ..ok.clone()
+        };
+        assert_eq!(validate(&fits), Ok(()));
         for (username, password) in [
             ("", "pw"),
             ("a b", "pw"),
+            ("a\u{a0}b", "pw"),
             ("a\r\nPASS x", "pw"),
             ("a\u{7f}", "pw"),
             ("a", ""),
@@ -933,6 +982,17 @@ mod unit_tests {
                 FailureReason::InvalidLogin,
                 "{username:?} / {password:?}"
             );
+        }
+        for (username, password) in [
+            ("u".repeat(249), "pw".to_owned()),
+            ("zhang".to_owned(), "x".repeat(249)),
+        ] {
+            let bad = Pop3Login {
+                username,
+                password: SecretValue::new(password),
+                ..ok.clone()
+            };
+            assert_eq!(validate(&bad).unwrap_err().reason, FailureReason::InvalidLogin);
         }
     }
 
@@ -973,7 +1033,7 @@ mod unit_tests {
         let temporary = transaction("[SYS/TEMP] try later");
         assert_eq!((temporary.reason, temporary.retryable), (FailureReason::Server, true));
         let detail = transaction("[sys/perm/whatever] no");
-        assert_eq!(detail.retryable, false);
+        assert!(!detail.retryable);
         let plain = transaction("no such message");
         assert_eq!((plain.reason, plain.retryable), (FailureReason::Server, true));
 

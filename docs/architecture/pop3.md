@@ -110,6 +110,7 @@ pub(crate) struct Capabilities {
 | — | 以上都不满足 | 返回 `AuthUnavailable`，不发送任何凭证 |
 
 - 已带初始响应的 `AUTH PLAIN` 却收到 `+` 属服务器违规：发 `*` 中止，返回 `Protocol`，不换机制。
+- 命令行上限 255 字节含 CRLF（RFC 2449 §4）对所有命令行生效：`USER` / `PASS` 在建连前校验，SASL 续行（base64）在选定机制后、发送前校验，超限返回 `InvalidLogin`。
 - 凭证只在 TLS 之内或显式 `Plaintext` 下发送；`StartTls` 未升级成功到不了认证这一步。
 - 认证阶段的 `-ERR` 按 §5 分类（`[AUTH]` 或无响应码 → `AuthRejected`）。认证失败后不发 `QUIT`（没有待提交的 `DELE`），直接断开。
 
@@ -151,7 +152,7 @@ pub(crate) enum FailureReason {
 | `TlsUnavailable` | `StartTls` 模式但服务器不提供 `STLS` | 否 |
 | `AuthUnavailable` | 没有可用的认证机制 | 否 |
 | `AuthRejected` | 认证被拒（`[AUTH]` 或无响应码） | 否 |
-| `InvalidLogin` | 用户名含空白或控制字符，或密码含控制字符 / 为空；发任何字节之前就拒绝（命令注入防护） | 否 |
+| `InvalidLogin` | 用户名为空、含空白或控制字符，密码为空或含控制字符；或 `USER` / `PASS` 命令行、所选认证机制的续行会超过 255 字节。全部在发出任何字节之前拒绝（命令注入防护） | 否 |
 | `Unsupported` | `UIDL` / `TOP` 回 `-ERR` 且 CAPA 未宣告该能力（或 `known == false`）；已宣告则为可重试的 `Server` | 否 |
 | `TooLarge` | `RETR` / `TOP` 超过调用方上限，或 `CAPA` / `LIST` / `UIDL` 响应超过 64 MiB | 否 |
 

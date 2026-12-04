@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::fake_server::{self, Message, Mode, Script, Stage, commands, saw};
+use super::fake_server::{self, Message, Mode, Script, Seen, Stage, commands, saw};
 use super::*;
 use crate::accounts::types::ProxyKind;
 use crate::net::test_support::{TestTls, dead_port, fake_socks5, proxy_route};
@@ -104,7 +104,7 @@ async fn a_plain_session_runs_the_maildrop_commands() {
         client.stat().await.unwrap(),
         Maildrop {
             messages: 0,
-            octets: 0
+            octets: 0,
         }
     );
     // An empty maildrop is an empty listing, not an error.
@@ -130,7 +130,7 @@ async fn round_trip(mode: Mode, tls_mode: TlsMode, tls: &TestTls) -> Seen {
         client.stat().await.unwrap(),
         Maildrop {
             messages: 3,
-            octets: total
+            octets: total,
         }
     );
     let listing = client.list().await.unwrap();
@@ -161,7 +161,7 @@ async fn round_trip(mode: Mode, tls_mode: TlsMode, tls: &TestTls) -> Seen {
     let headers = client.top(2, 1, MEBIBYTE).await.unwrap();
     assert!(headers.starts_with(b"From: a@example.test\r\n"));
     assert!(headers.ends_with(b"\r\n\r\n.line one\r\n"), "{headers:?}");
-    assert!(!headers.contains(b"line two"));
+    assert!(!headers.windows(8).any(|window| window == b"line two".as_slice()));
     client.dele(2).await.unwrap();
     client.rset().await.unwrap();
     client.dele(3).await.unwrap();
@@ -247,6 +247,8 @@ async fn starttls_without_stls_quits_before_any_credential() {
     run.tls = tls_for(&tls);
     let failure = run.connect().await.err().unwrap();
     assert_eq!(reason_of(failure), (FailureReason::TlsUnavailable, false));
+    // The QUIT is fire-and-forget; wait for the server to record it.
+    wait_for_log(&seen, 2).await;
     assert_eq!(commands(&seen), ["CAPA", "QUIT"]);
 }
 
@@ -348,10 +350,7 @@ async fn a_server_that_worked_with_rustls_is_never_downgraded() {
     let failure = run.connect().await.err().unwrap();
     assert_eq!(reason_of(failure), (FailureReason::TlsVerification, false));
     let state = seen.lock().unwrap();
-    assert_eq!(
-        (state.connections, state.tls_handshakes_refused),
-        (2, 1)
-    );
+    assert_eq!((state.connections, state.tls_handshakes_refused), (2, 1));
 }
 
 #[tokio::test]
@@ -373,10 +372,7 @@ async fn authentication_failures_keep_the_working_tls_stack() {
     let failure = run.connect().await.err().unwrap();
     assert_eq!(reason_of(failure), (FailureReason::TlsVerification, false));
     let state = seen.lock().unwrap();
-    assert_eq!(
-        (state.connections, state.tls_handshakes_refused),
-        (2, 1)
-    );
+    assert_eq!((state.connections, state.tls_handshakes_refused), (2, 1));
 }
 
 #[tokio::test]
@@ -628,6 +624,58 @@ async fn top_refused_by_a_server_that_never_advertised_it_is_unsupported() {
         reason_of(client.top(1, 0, MEBIBYTE).await.err().unwrap()),
         (FailureReason::Unsupported, false)
     );
+}
+
+#[tokio::test]
+async fn a_listing_line_over_the_status_line_limit_is_a_protocol_error() {
+    let huge = Message {
+        uidl: "u".repeat(3000),
+        octets: 1,
+        body: b"Subject: s\r\n\r\n".to_vec(),
+    };
+    let (port, _) = fake_server::start(Script::new(Mode::Plain).messages(vec![huge])).await;
+    let mut client = Run::new(port, TlsMode::Plaintext).connect().await.unwrap();
+    // LIST lines are short; the UIDL line is not.
+    assert_eq!(client.list().await.unwrap().len(), 1);
+    let failure = client.uidl().await.err().unwrap();
+    assert_eq!(reason_of(failure), (FailureReason::Protocol, false));
+}
+
+#[tokio::test]
+async fn a_body_cut_off_midway_is_a_network_error() {
+    let mut script = Script::new(Mode::Plain).messages(three_messages());
+    script.drop_body_after = Some(40);
+    let (port, seen) = fake_server::start(script).await;
+    let mut client = Run::new(port, TlsMode::Plaintext).connect().await.unwrap();
+    let failure = client.retr(1, MEBIBYTE).await.err().unwrap();
+    assert_eq!(reason_of(failure), (FailureReason::Network, true));
+    assert_eq!(reason_of(client.stat().await.err().unwrap()).0, FailureReason::Protocol);
+    drop(client);
+    assert!(!saw(&seen, "QUIT"));
+}
+
+#[tokio::test]
+async fn a_deleted_message_is_no_longer_there_for_retr() {
+    let (port, seen) =
+        fake_server::start(Script::new(Mode::Plain).messages(three_messages())).await;
+    let mut client = Run::new(port, TlsMode::Plaintext).connect().await.unwrap();
+    client.dele(1).await.unwrap();
+    let failure = client.retr(1, MEBIBYTE).await.err().unwrap();
+    assert_eq!(reason_of(failure), (FailureReason::Server, true));
+    // A refusal is not a broken session.
+    assert_eq!(client.stat().await.unwrap().messages, 2);
+    client.quit().await.unwrap();
+    assert_eq!(seen.lock().unwrap().deleted, [1]);
+}
+
+#[tokio::test]
+async fn login_delay_is_read_from_capa() {
+    let script =
+        Script::new(Mode::Plain).capabilities(vec!["USER", "UIDL", "LOGIN-DELAY 30"]);
+    let (port, _) = fake_server::start(script).await;
+    let mut client = Run::new(port, TlsMode::Plaintext).connect().await.unwrap();
+    assert_eq!(client.capabilities().login_delay, Some(30));
+    client.quit().await.unwrap();
 }
 
 #[tokio::test]

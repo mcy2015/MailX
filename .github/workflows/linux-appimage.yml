@@ -26,55 +26,90 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - name: Install Linux build dependencies
-        timeout-minutes: 20
-        run: bash scripts/install-linux-build-deps.sh --packaging
-      - run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.os }}
+      # Bun comes from the runner's install and is only mounted into the build
+      # container below, so its version is still pinned by package.json.
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
-      - run: bun install --frozen-lockfile
-      - name: Prepare Linux tray dependencies
-        run: bun scripts/prepare-linux-appimage.mjs --out "$RUNNER_TEMP/tauri-linux-appimage.json"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # The default cache key does not distinguish build environments.
+          key: debian12-${{ matrix.platform }}
+          workspaces: ". -> target"
+      # The installers must load on Debian 12 (glibc 2.36) and newer, so they
+      # are linked there on purpose. On the Ubuntu 24.04 runner the Rust
+      # standard library's weak pidfd symbols bind to GLIBC_2.39, and the
+      # executables then refuse to start on any older glibc
+      # (docs/development/validation.md). The container runs the pinned
+      # toolchain from rust-toolchain.toml and the same dependency script as
+      # the release build; cargo's registry and the target directory stay on
+      # the runner through bind mounts so the cache action sees them.
       # Manual checks never use the release environment or signing credentials.
-      - name: Build unsigned Linux installers
-        env:
-          APPIMAGE_EXTRACT_AND_RUN: '1'
-        run: |
-          bun run tauri build \
-            --config "$RUNNER_TEMP/tauri-linux-appimage.json" \
-            --bundles deb,rpm,appimage \
-            --config '{"bundle":{"createUpdaterArtifacts":false}}'
-      - name: Check installer architectures
-        id: installers
+      - name: Build and check unsigned installers on Debian 12
         env:
           PLATFORM: ${{ matrix.platform }}
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          UPDATER_OFF: '{"bundle":{"createUpdaterArtifacts":false}}'
+        run: |
+          mkdir -p "$HOME/.cargo/registry"
+          docker run --rm \
+            --mount "type=bind,src=$PWD,dst=/src" \
+            --mount "type=bind,src=$HOME/.cargo/registry,dst=/usr/local/cargo/registry" \
+            --mount "type=bind,src=$HOME/.bun/bin,dst=/opt/bun,readonly" \
+            --workdir /src \
+            --env PATH=/opt/bun:/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            --env CARGO_TERM_COLOR \
+            --env DEBIAN_FRONTEND=noninteractive \
+            --env APPIMAGE_EXTRACT_AND_RUN \
+            --env PLATFORM \
+            --env UPDATER_OFF \
+            rust:1.94.0-bookworm \
+            bash -ec '
+              bash scripts/install-linux-build-deps.sh --packaging
+              rustup show active-toolchain || rustup toolchain install
+              bun install --frozen-lockfile
+              mkdir -p target
+              bun scripts/prepare-linux-appimage.mjs --out /src/target/tauri-linux-appimage.json
+              bun run tauri build \
+                --config /src/target/tauri-linux-appimage.json \
+                --bundles deb,rpm,appimage \
+                --config "$UPDATER_OFF"
+              shopt -s nullglob
+              appimages=(target/release/bundle/appimage/*.AppImage)
+              debs=(target/release/bundle/deb/*.deb)
+              rpms=(target/release/bundle/rpm/*.rpm)
+              if [ "${#appimages[@]}" -ne 1 ] || [ "${#debs[@]}" -ne 1 ] || [ "${#rpms[@]}" -ne 1 ]; then
+                echo "Expected exactly one DEB, RPM and AppImage." >&2
+                exit 1
+              fi
+              bash scripts/check-linux-installers.sh "$PLATFORM" "${debs[0]}" "${rpms[0]}" "${appimages[0]}"
+              # Leave the bind mounts owned by the runner user for the cache
+              # and artifact steps.
+              chown -R --reference=/src /src /usr/local/cargo/registry
+            '
+      - name: Locate installers
+        id: installers
         run: |
           shopt -s nullglob
-          appimages=(target/release/bundle/appimage/*.AppImage)
           debs=(target/release/bundle/deb/*.deb)
-          rpms=(target/release/bundle/rpm/*.rpm)
-          if [ "${#appimages[@]}" -ne 1 ] || [ "${#debs[@]}" -ne 1 ] || [ "${#rpms[@]}" -ne 1 ]; then
-            echo 'Expected exactly one DEB, RPM and AppImage.' >&2
+          appimages=(target/release/bundle/appimage/*.AppImage)
+          if [ "${#debs[@]}" -ne 1 ] || [ "${#appimages[@]}" -ne 1 ]; then
+            echo 'Expected exactly one DEB and AppImage.' >&2
             exit 1
           fi
-          bash scripts/check-linux-installers.sh "$PLATFORM" "${debs[0]}" "${rpms[0]}" "${appimages[0]}"
-          printf 'deb=%s\nappimage=%s\n' "${debs[0]}" "${appimages[0]}" >> "$GITHUB_OUTPUT"
+          printf 'deb=%s\nappimage=%s\n' "$(realpath "${debs[0]}")" "$(realpath "${appimages[0]}")" >> "$GITHUB_OUTPUT"
       - name: Check AppImage startup and missing-tray fallback
         env:
           APPIMAGE: ${{ steps.installers.outputs.appimage }}
         run: bash scripts/smoke-linux-appimage.sh "$APPIMAGE"
-      - name: Install the DEB on clean Ubuntu 24.04
+      - name: Install the DEB on clean Debian 12
         if: ${{ !cancelled() && steps.installers.outcome == 'success' }}
         env:
           DEB: ${{ steps.installers.outputs.deb }}
         run: |
           docker run --rm --env DEBIAN_FRONTEND=noninteractive \
             --mount "type=bind,src=$(realpath "$DEB"),dst=/tmp/MailX.deb,readonly" \
-            ubuntu:24.04 bash -ec '
+            debian:12 bash -ec '
               apt-get -o Acquire::Retries=3 update --error-on=any
               apt-get -o Acquire::Retries=3 install -y --no-install-recommends /tmp/MailX.deb
               test -x /usr/bin/mailx-desktop
@@ -85,8 +120,9 @@ jobs:
                 exit 1
               fi
             '
-      - name: Preserve installers for diagnosis
-        if: always()
+      # This fork builds for its own machines: keep the installers long enough
+      # to download and install them.
+      - name: Preserve installers
         uses: actions/upload-artifact@v4
         with:
           name: installers-${{ matrix.platform }}
@@ -94,8 +130,8 @@ jobs:
             target/release/bundle/deb/*.deb
             target/release/bundle/rpm/*.rpm
             target/release/bundle/appimage/*.AppImage
-          if-no-files-found: warn
-          retention-days: 1
+          if-no-files-found: error
+          retention-days: 14
       - name: Preserve Linux AppImage evidence
         if: always()
         uses: actions/upload-artifact@v4

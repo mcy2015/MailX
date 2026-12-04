@@ -117,7 +117,7 @@ git diff --check
 
 发版 PR（只改版本文件与 `CHANGELOG.md`，且与 `version:bump` 的输出一致）只运行版本与日志的轻量检查。合并到 `main` 时，若推送前的提交 `CI result` 已通过，合并提交同样只跑轻量检查，否则跑全量检查；发版工作流在构建前核对该提交的 `CI result` 已通过。验证这一规则时，确认推送前提交 CI 未完成或失败、推送含其他改动、判定出错时都回到全量检查；规则见[发布流程](release.md#发版-pr-的-ci)。判定脚本另有单元测试。
 
-CI、手动 Linux 打包检查与 Release 共用 `scripts/install-linux-build-deps.sh`。x64 优先使用官方 HTTPS archive / security 镜像，ARM64 使用 Ubuntu Ports。失败时恢复 runner 原镜像，再回退到相应架构的社区镜像。APT 校验 Ubuntu 存档签名，并保留下载重试与连接 / 读取超时。每次尝试的索引更新限 3 分钟、依赖安装限 5 分钟，整个步骤上限 20 分钟。修改镜像策略后运行 `actionlint` 和 ShellCheck，并核对两种架构的工作流结果。
+CI、手动 Linux 打包检查与 Release 共用 `scripts/install-linux-build-deps.sh`。x64 优先使用官方 HTTPS archive / security 镜像，ARM64 使用 Ubuntu Ports；Debian 12 容器里以 root 直接使用默认源，不改写镜像。失败时恢复 runner 原镜像，再回退到相应架构的社区镜像。APT 校验 Ubuntu 存档签名，并保留下载重试与连接 / 读取超时。每次尝试的索引更新限 3 分钟、依赖安装限 5 分钟，整个步骤上限 20 分钟。修改镜像策略后运行 `actionlint` 和 ShellCheck，并核对两种架构的工作流结果。
 
 `.github/workflows/ci.yml` 在每个 PR 和推送到 main 时运行，应用的 Linux 任务使用与发布构建一致的 Ubuntu 24.04，运行哪些任务由变更范围决定（见[发版流程](release.md#发版-pr-的-ci)）：
 
@@ -131,9 +131,9 @@ PR 上只编译不测试的平台，测试失败要到合入 main 后才会发�
 
 `rust:test:ci` 用 [cargo-nextest](https://nexte.st/) 运行与 `rust:test` 相同的测试，配置在 `.config/nextest.toml` 的 `ci` 档：每个测试单独进程、失败后继续跑完、超过 30 秒标记为慢测试、超过 5 分钟判为失败，结束时列出慢测试。仓库没有文档测试，nextest 不运行文档测试不影响覆盖。依赖在开发与测试构建中也按 `opt-level = 2` 编译（`.cargo/config.toml`），工作区自身的 crate 不优化。Rust 缓存只在推送到 main 时保存，PR 只读取；缓存键包含 `.cargo/config.toml` 的哈希，改动构建档后不会复用旧设置编译的产物；版本号变化不影响缓存。缓存失效后的首次冷编译在 Windows 上要 40 多分钟，任务上限为 60 分钟。
 
-`.github/workflows/linux-appimage.yml` 通过 `workflow_dispatch` 手动触发，在各自原生的 Ubuntu 24.04 runner 上构建无更新签名的 x64 和 ARM64 AppImage、DEB、RPM。检查安装包架构及主程序和 `mailx-mcp` 的 ELF 架构，并在干净的同架构 Ubuntu 容器中用 APT 安装 DEB。RPM 的安装和启动在目标发行版上验证。
+`.github/workflows/linux-appimage.yml` 通过 `workflow_dispatch` 手动触发，在 Ubuntu 24.04 runner 上经 Docker 在 `rust:1.94.0-bookworm` 容器（Debian 12，glibc 2.36）里构建无更新签名的 x64 和 ARM64 AppImage、DEB、RPM：产物必须能在 glibc 2.36 及更新的系统上启动，而直接在 Ubuntu 24.04 上链接会把 Rust 标准库的弱 `pidfd_spawnp` / `pidfd_getpid` 绑到 `GLIBC_2.39`，旧系统加载器在 `main` 之前就拒绝加载。检查安装包架构及主程序和 `mailx-mcp` 的 ELF 架构，并在干净的同架构 Debian 12 容器中用 APT 安装 DEB。RPM 的安装和启动在目标发行版上验证。
 
-- AppImage 使用无系统 AppIndicator 的 Ubuntu 24.04 Docker 环境。检查包内 ELF 和 AppImage runtime 的架构及 glibc 需求上限 2.39，以及五个托盘库的 SONAME、依赖解析与动态加载。正常启动和移除 AppIndicator 后的降级启动都须显示主窗口、持续存活并建立隔离的空数据库。容器以非 root 运行，断网、移除全部 capabilities，并放开外层 seccomp / AppArmor 以保留 WebKit 沙箱。证据按架构存入 `linux-appimage-evidence-*`。可在有 Docker 的同架构 Linux 主机上运行 `bash scripts/smoke-linux-appimage.sh <AppImage 路径>` 重现。发布前还应在有桌面的 Linux 上核对相应环境中的托盘交互。
+- AppImage 使用无系统 AppIndicator 的 Debian 12 Docker 环境。检查包内 ELF 和 AppImage runtime 的架构及 glibc 需求上限 2.36，以及五个托盘库的 SONAME、依赖解析与动态加载。正常启动和移除 AppIndicator 后的降级启动都须显示主窗口、持续存活并建立隔离的空数据库。容器以非 root 运行，断网、移除全部 capabilities，并放开外层 seccomp / AppArmor 以保留 WebKit 沙箱。证据按架构存入 `linux-appimage-evidence-*`。可在有 Docker 的同架构 Linux 主机上运行 `bash scripts/smoke-linux-appimage.sh <AppImage 路径>` 重现。发布前还应在有桌面的 Linux 上核对相应环境中的托盘交互。
 
 `.github/workflows/provider-tls.yml` 手动触发，不进入 PR CI，不使用账号或凭证。它运行被忽略的 `live_provider_tls` 测试，经生产代码的 TLS 回退路径连接账号预设和 OAuth 服务商的每个 IMAP / SMTP 端点并读取服务器问候。通过标准：每个端点返回 IMAP `* OK`、SMTP `220` 或 STARTTLS 后的 `250`。系统默认禁用了[回退](../architecture/provider-compatibility.md#7-连接-tls-实现)所需套件的平台（如 Windows Server）不计入结论。修改 TLS 回退规则、`native-tls` 版本或预设端点后运行。检查其他服务器时，在本机设置 `MAILX_TLS_SURVEY="host:port ..."` 运行同一测试。
 
@@ -159,7 +159,7 @@ Windows ARM64 安装包由 Release 工作流在 `windows-11-arm` 上原生构建
 - 手动运行 `bun run tauri dev` 或 `bun run desktop:dev:isolated`：检查页面加载、创建、编辑和关闭后重启；应保留账号 ID 与非敏感配置，始终显示连接尚未验证。检查共享 / 独立密码、版本冲突、密码不回填、键盘操作和窗口缩放。第二个核心打开相同数据目录应明确被拒绝。
 - 宿主测试检查本地 main 窗口及来源 URL 限制、畸形或越权参数的固定脱敏错误，以及系统凭据错误不透传原始值。
 - 系统凭据库需要显式执行被忽略的原生测试；只使用合成条目，并在结束后清理。
-- 应用偏好：`settings.json` 的损坏恢复应留下 `.bak` 并提示；修改主题、强调色、字体与字号后重启应保持且启动无闪烁；窗口缩到 768px 以下时设置导航仍可用。三平台的字体回退、原生取色器与 WebView 表现需分别在对应系统上确认。
+- 应用偏好：`settings.json` 的损坏恢复应留下 `.bak` 并提示；修改主题、强调色、字体与字号后重启应保持且启动无闪烁；窗口缩到 768px 以下时设置导航仍可用。三平台的字体回退、已安装字体列表、原生取色器与 WebView 表现需分别在对应系统上确认；字体列表读取失败时仍可手动输入字体名。
 
 ### 邮件头同步、按需正文与隔离阅读
 

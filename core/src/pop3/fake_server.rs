@@ -655,7 +655,7 @@ async fn run(mut socket: Socket, script: Script, seen: Seen) -> std::io::Result<
                 let reply =
                     canned(Stage::Quit).unwrap_or_else(|| "+OK fake POP3 signing off".into());
                 if reply.starts_with("+OK") {
-                    seen.lock().unwrap().deleted.extend(deleted.drain(..));
+                    seen.lock().unwrap().deleted.append(&mut deleted);
                 }
                 say(&mut socket, &format!("{reply}\r\n")).await?;
                 return Ok(());

@@ -921,9 +921,9 @@ mod unit_tests {
         assert_eq!(uidl[1].number, 2);
         assert!(parse_uidl(b"1 has space\r\n").is_err());
         assert!(parse_uidl(b"1 \r\n").is_err());
-        assert!(parse_uidl(&format!("1 {}\r\n", "a".repeat(71)).as_bytes()).is_err());
+        assert!(parse_uidl(format!("1 {}\r\n", "a".repeat(71)).as_bytes()).is_err());
         assert_eq!(
-            parse_uidl(&format!("1 {}\r\n", "a".repeat(70)).as_bytes())
+            parse_uidl(format!("1 {}\r\n", "a".repeat(70)).as_bytes())
                 .unwrap()
                 .len(),
             1

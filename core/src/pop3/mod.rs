@@ -345,6 +345,7 @@ fn err_status(status: &Status, login: &Pop3Login, stage: Stage) -> Failure {
         Some("LOGIN-DELAY") => Failure::transient(FailureReason::LoginDelay),
         Some("AUTH") if stage == Stage::Auth => Failure::permanent(FailureReason::AuthRejected),
         Some("SYS/PERM") => Failure::permanent(FailureReason::Server),
+        Some("SYS/TEMP") => Failure::transient(FailureReason::Server),
         _ if locked_by_text => Failure::transient(FailureReason::Locked),
         _ if stage == Stage::Auth => Failure::permanent(FailureReason::AuthRejected),
         _ => Failure::transient(FailureReason::Server),
@@ -355,8 +356,8 @@ fn err_status(status: &Status, login: &Pop3Login, stage: Stage) -> Failure {
 
 /// POP3 arguments are printable and single, and a command line is at most 255
 /// octets (RFC 2449 section 4); anything else would split, inject or exceed.
-/// Checked before a single byte is sent. The SASL continuation lines are
-/// checked where the mechanism is known.
+/// Checked before a single byte is sent. SASL response lines that follow an
+/// empty challenge are not command lines and carry no such limit.
 fn validate(login: &Pop3Login) -> Result<(), Failure> {
     let password = login.password.expose_secret();
     let username_ok = !login.username.is_empty()
@@ -619,10 +620,8 @@ async fn authenticate(
 
     if has("PLAIN") {
         let token = STANDARD.encode(format!("\0{}\0{password}", login.username));
-        // A response line is itself a command line (RFC 2449 section 4).
-        if !fits_command(&token) {
-            return Err(Failure::permanent(FailureReason::InvalidLogin));
-        }
+        // RFC 5034 section 4: the command line is bounded, the response line
+        // that follows an empty challenge is not.
         let status = if fits_command(&format!("AUTH PLAIN {token}")) {
             exchange(conn, &format!("AUTH PLAIN {token}"), budget).await?
         } else {
@@ -651,9 +650,6 @@ async fn authenticate(
     if has("LOGIN") {
         let encoded_user = STANDARD.encode(&login.username);
         let encoded_password = STANDARD.encode(password);
-        if !fits_command(&encoded_user) || !fits_command(&encoded_password) {
-            return Err(Failure::permanent(FailureReason::InvalidLogin));
-        }
         let first = exchange(conn, "AUTH LOGIN", budget).await?;
         match first.indicator {
             Indicator::Ok => return Ok(()),
@@ -1049,6 +1045,12 @@ mod unit_tests {
             (FailureReason::Server, false)
         );
         let temporary = transaction("[SYS/TEMP] try later");
+        assert_eq!(
+            (temporary.reason, temporary.retryable),
+            (FailureReason::Server, true)
+        );
+        // A temporary server problem during authentication is not a verdict.
+        let temporary = auth("[SYS/TEMP] try later");
         assert_eq!(
             (temporary.reason, temporary.retryable),
             (FailureReason::Server, true)

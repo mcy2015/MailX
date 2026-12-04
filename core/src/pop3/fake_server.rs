@@ -477,12 +477,13 @@ async fn run(mut socket: Socket, script: Script, seen: Seen) -> std::io::Result<
                 }
             }
             "AUTH" => {
-                let parts = argument
-                    .as_deref()
-                    .unwrap_or_default()
-                    .split_once(' ')
-                    .map_or((None, None), |(mech, rest)| (Some(mech), Some(rest)));
-                match parts {
+                let argument = argument.as_deref().unwrap_or_default();
+                let (mechanism, response) = match argument.split_once(' ') {
+                    Some((mechanism, response)) => (Some(mechanism), Some(response)),
+                    None if !argument.is_empty() => (Some(argument), None),
+                    None => (None, None),
+                };
+                match (mechanism, response) {
                     (Some("PLAIN"), Some(response)) => {
                         let (user, password) = decode_plain(response);
                         seen.lock().unwrap().auth_username = Some(user.clone());
